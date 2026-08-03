@@ -146,3 +146,38 @@ So `threads: 4` and `mem_mb=128` will result in `-R rusage[mem=32]`. If the requ
 The executor automatically detects the request unit from cluster configuration, so if your cluster does not use MB,
 you do not need to do anything.
 
+## Customizing the LSF job name
+
+By default, each submitted job is named
+`Snakemake_{rule_or_group}:{wildcards}___{run_uuid}` (the `:{wildcards}`
+part is omitted for jobs without wildcards). This is what you see in the
+`JOB_NAME` column of `bjobs`.
+
+The name can be customized through the executor settings, which can be given on
+the command line or from a [profile](https://snakemake.readthedocs.io/en/latest/executing/cli.html#profiles):
+
+| Setting                       | Effect                                                                                                 |
+|-------------------------------|--------------------------------------------------------------------------------------------------------|
+| `--lsf-jobname-prefix-env`    | *Name* of an environment variable whose value is prepended to every job name.                          |
+| `--lsf-jobname-suffix-env`    | *Name* of an environment variable whose value is appended to every job name.                           |
+| `--lsf-jobname-no-default`    | Drop the default `Snakemake_<rule>:<wildcards>` part, keeping only the prefix/suffix and the run UUID.  |
+
+Note that the prefix/suffix settings take the **name of an environment
+variable**, not the literal string. This keeps the actual value (which may be
+user-, project- or site-specific) out of the workflow configuration and lets it
+be supplied by the runtime environment.
+
+For example, with a profile containing:
+
+```yaml
+lsf-jobname-prefix-env: "MY_PROJECT"
+lsf-jobname-suffix-env: "USER"
+```
+
+and `MY_PROJECT=proj42_` exported in your environment, a job is named like
+`proj42_Snakemake_rule_align:sample=A___<uuid>alice`.
+
+**Note:** the `<run_uuid>` is always kept, regardless of these settings. The
+plugin relies on it to track its own jobs (`bjobs -aJ '*<run_uuid>*'`), so it
+cannot be removed.
+

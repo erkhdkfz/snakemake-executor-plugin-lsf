@@ -8,24 +8,67 @@ __copyright__ = (
 __email__ = "johannes.koester@uni-due.de"
 __license__ = "MIT"
 
+import math
 import os
 import re
+import shlex
 import subprocess
 import time
 import uuid
-import math
-import shlex
-import packaging
-from typing import List, AsyncGenerator
 from collections import Counter
-from humanfriendly import InvalidTimespan, parse_timespan
+from dataclasses import dataclass, field
+from typing import List, AsyncGenerator, Optional
 
+import packaging
 import snakemake.resources
+from humanfriendly import InvalidTimespan, parse_timespan
+from snakemake_interface_common.exceptions import WorkflowError
 from snakemake_interface_executor_plugins.executors.base import SubmittedJobInfo
 from snakemake_interface_executor_plugins.executors.remote import RemoteExecutor
-from snakemake_interface_executor_plugins.settings import CommonSettings
 from snakemake_interface_executor_plugins.jobs import JobExecutorInterface
-from snakemake_interface_common.exceptions import WorkflowError
+from snakemake_interface_executor_plugins.settings import (
+    CommonSettings,
+    ExecutorSettingsBase,
+)
+
+
+# Optional:
+# Define settings that the user can configure (e.g. via the command line,
+# a profile or a workflow's configuration). Snakemake exposes each field as a
+# ``--lsf-<field-name>`` command line argument (dashes instead of underscores).
+@dataclass
+class ExecutorSettings(ExecutorSettingsBase):
+    jobname_prefix_env: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Name of an environment variable whose value is prepended "
+            "to every LSF job name. Note that this is the *name* of the "
+            "environment variable to read, not the prefix itself; this lets "
+            "the actual value be provided by the runtime environment. Leave "
+            "unset for no prefix.",
+            "required": False,
+        },
+    )
+    jobname_suffix_env: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Name of an environment variable whose value is appended "
+            "to every LSF job name. As with the prefix, this is the *name* of "
+            "the environment variable to read, not the suffix itself. Leave "
+            "unset for no suffix.",
+            "required": False,
+        },
+    )
+    jobname_no_default: bool = field(
+        default=False,
+        metadata={
+            "help": "Drop the default 'Snakemake_<rule>:<wildcards>' part of "
+            "the job name, keeping only the configured prefix/suffix and the "
+            "run UUID.",
+            "required": False,
+        },
+    )
+
 
 # Required:
 # Specify common settings shared by various executors.
@@ -94,10 +137,19 @@ class Executor(RemoteExecutor):
             wildcard_str_job = ",".join(
                 [f"{k}={v}" for k, v in wildcard_dict_noslash.items()]
             )
-            jobname = f"Snakemake_{log_folder}:{wildcard_str_job}___({self.run_uuid})"
         else:
-            jobname = f"Snakemake_{log_folder}___({self.run_uuid})"
             wildcard_str = "unique"
+            wildcard_str_job = ""
+
+        settings = self.executor_settings
+        jobname = build_jobname(
+            self.run_uuid,
+            log_folder,
+            wildcard_str_job,
+            prefix=resolve_env_value(getattr(settings, "jobname_prefix_env", None)),
+            suffix=resolve_env_value(getattr(settings, "jobname_suffix_env", None)),
+            include_default=not getattr(settings, "jobname_no_default", False),
+        )
 
         lsf_logfile = os.path.abspath(
             f".snakemake/lsf_logs/{log_folder}/{wildcard_str}/{self.run_uuid}.log"
@@ -679,6 +731,66 @@ class Executor(RemoteExecutor):
         ).lower()
 
         return lsf_config
+
+
+def resolve_env_value(env_var_name):
+    """
+    Return the value of the environment variable named ``env_var_name``.
+
+    ``env_var_name`` is itself configured by the user (e.g. via
+    ``--lsf-jobname-prefix-env``); this indirection keeps the *name* of the
+    environment variable out of the plugin, while letting the actual value be
+    supplied by the runtime environment.
+
+    Returns an empty string if ``env_var_name`` is unset (``None``/empty) or if
+    the named environment variable does not exist.
+    """
+    if not env_var_name:
+        return ""
+    return os.environ.get(env_var_name, "")
+
+
+def build_jobname(
+    run_uuid,
+    log_folder,
+    wildcard_str_job="",
+    prefix="",
+    suffix="",
+    include_default=True,
+):
+    """
+    Construct the LSF job name (the ``-J`` value).
+
+    By default the name is
+    ``Snakemake_{log_folder}:{wildcard_str_job}___{run_uuid}`` (or without the
+    ``:{wildcard_str_job}`` part for jobs that have no wildcards), which keeps
+    the historic behaviour.
+
+    The name can be customised through the executor settings (see
+    ``ExecutorSettings``), which resolve to the ``prefix``/``suffix``/
+    ``include_default`` arguments here:
+
+    - ``prefix``: prepended to the name.
+    - ``suffix``: appended to the name.
+    - ``include_default``: when ``False``, the default
+      ``Snakemake_{log_folder}...`` part is dropped, leaving only the
+      (optional) prefix, the run UUID and the (optional) suffix.
+
+    The ``run_uuid`` is *always* part of the name, regardless of the options
+    above, because the status queries in ``check_active_jobs`` filter submitted
+    jobs by this UUID (``bjobs -aJ '*{run_uuid}*'`` and the ``lsb.events``
+    scan). Dropping it would make the plugin unable to track its own jobs.
+    """
+    if include_default:
+        if wildcard_str_job:
+            default_part = f"Snakemake_{log_folder}:{wildcard_str_job}"
+        else:
+            default_part = f"Snakemake_{log_folder}"
+        body = f"{default_part}___{run_uuid}"
+    else:
+        body = run_uuid
+
+    return f"{prefix}{body}{suffix}"
 
 
 def walltime_lsf_to_generic(w):
