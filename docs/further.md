@@ -181,3 +181,23 @@ and `MY_PROJECT=proj42_` exported in your environment, a job is named like
 plugin relies on it to track its own jobs (`bjobs -aJ '*<run_uuid>*'`), so it
 cannot be removed.
 
+## Setting the queue from an environment variable
+
+Besides the per-rule `lsf_queue` resource, the queue (`bsub -q`) can also be
+resolved from an environment variable, configured via `--lsf-queue-env`:
+
+| Setting             | Effect                                                                           |
+|---------------------|----------------------------------------------------------------------------------|
+| `--lsf-queue-env`   | *Name* of an environment variable whose value is used as the queue.              |
+
+As with the job-name settings, this is the *name* of the environment variable
+to read, not the queue itself. The queue is chosen with the following
+precedence:
+
+1. the per-rule `lsf_queue` resource,
+2. the environment variable named by `--lsf-queue-env`,
+3. the cluster default queue.
+
+For example, with `--lsf-queue-env LSF_QUEUE` and `LSF_QUEUE=gpu` exported, all
+rules without an explicit `lsf_queue` resource are submitted with `-q gpu`.
+

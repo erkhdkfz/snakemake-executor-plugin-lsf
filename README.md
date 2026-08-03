@@ -186,3 +186,72 @@ and `MY_PROJECT=proj42_` exported in your environment, a job is named like
 plugin relies on it to track its own jobs (`bjobs -aJ '*<run_uuid>*'`), so it
 cannot be removed.
 
+## Setting the queue from an environment variable
+
+Besides the per-rule `lsf_queue` resource, the queue (`bsub -q`) can also be
+resolved from an environment variable, configured via `--lsf-queue-env`:
+
+| Setting             | Effect                                                                           |
+|---------------------|----------------------------------------------------------------------------------|
+| `--lsf-queue-env`   | *Name* of an environment variable whose value is used as the queue.              |
+
+As with the job-name settings, this is the *name* of the environment variable
+to read, not the queue itself. The queue is chosen with the following
+precedence:
+
+1. the per-rule `lsf_queue` resource,
+2. the environment variable named by `--lsf-queue-env`,
+3. the cluster default queue.
+
+For example, with `--lsf-queue-env LSF_QUEUE` and `LSF_QUEUE=gpu` exported, all
+rules without an explicit `lsf_queue` resource are submitted with `-q gpu`.
+
+## Configuring these settings in a profile `config.yaml`
+
+Rather than passing all of the above on the command line, the recommended way is
+to persist them in a [profile](https://snakemake.readthedocs.io/en/latest/executing/cli.html#profiles).
+A profile is a directory containing a `config.yaml` file; you then run Snakemake
+with `--profile <that directory>` (or `--workflow-profile`, or via the
+`SNAKEMAKE_PROFILE` environment variable).
+
+Every executor setting maps to a `config.yaml` key by dropping the leading `--`
+(so `--lsf-queue-env` becomes `lsf-queue-env`). A complete example
+(`myprofile/config.yaml`):
+
+```yaml
+# core execution settings
+executor: lsf
+jobs: 100                       # max concurrently submitted jobs
+
+# default resources applied to every rule
+default-resources:
+  - "lsf_project=my_project"
+  - "runtime=60"                # minutes
+
+# --- this plugin's settings ---
+# read the queue from the $LSF_QUEUE environment variable
+lsf-queue-env: "LSF_QUEUE"
+
+# job-name customization (names of env variables to read, not the values)
+lsf-jobname-prefix-env: "MY_PROJECT"
+lsf-jobname-suffix-env: "USER"
+# lsf-jobname-no-default: true  # uncomment to drop the default name part
+```
+
+Run it with:
+
+```console
+export LSF_QUEUE=gpu
+export MY_PROJECT=proj42_
+snakemake --profile myprofile
+```
+
+With the profile above, a job for `rule align` (wildcard `sample=A`, user
+`alice`) is submitted with `-q gpu` and named
+`proj42_Snakemake_rule_align:sample=A___<uuid>alice`.
+
+Note that `lsf-queue-env`, `lsf-jobname-prefix-env` and `lsf-jobname-suffix-env`
+hold the **names** of environment variables — their values (`gpu`, `proj42_`,
+`alice`) come from the environment at run time, keeping site-specific values out
+of the committed profile.
+

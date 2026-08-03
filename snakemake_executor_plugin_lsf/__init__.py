@@ -68,6 +68,18 @@ class ExecutorSettings(ExecutorSettingsBase):
             "required": False,
         },
     )
+    queue_env: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Name of an environment variable whose value is used as the "
+            "LSF queue (bsub -q) when a rule does not set the 'lsf_queue' "
+            "resource. As with the job-name settings, this is the *name* of the "
+            "environment variable to read, not the queue itself. It takes "
+            "precedence over the cluster default queue, but not over a rule's "
+            "'lsf_queue' resource. Leave unset to use the cluster default.",
+            "required": False,
+        },
+    )
 
 
 # Required:
@@ -646,16 +658,28 @@ class Executor(RemoteExecutor):
 
     def get_queue_arg(self, job: JobExecutorInterface):
         """
-        checks whether the desired queue is valid,
-        returns a default queue, if applicable
-        else raises an error - implicetly.
+        Determine the '-q <queue>' argument for a job.
+
+        Queue precedence:
+          1. the per-rule 'lsf_queue' resource,
+          2. an environment variable named via '--lsf-queue-env',
+          3. the cluster default queue.
+        Returns an empty string if none of these yields a queue.
         """
-        if job.resources.get("lsf_queue"):
-            queue = job.resources.lsf_queue
+        lsf_queue = job.resources.get("lsf_queue")
+        env_queue = resolve_env_value(
+            getattr(self.executor_settings, "queue_env", None)
+        )
+        # Only fall back to (and warn about) the cluster default queue when
+        # neither the resource nor the configured env variable provides one.
+        if lsf_queue or env_queue:
+            default_queue = ""
         else:
             if self._fallback_queue is None:
                 self._fallback_queue = self.get_default_queue(job)
-            queue = self._fallback_queue
+            default_queue = self._fallback_queue
+        # precedence: per-rule resource > env variable > cluster default
+        queue = lsf_queue or env_queue or default_queue or ""
         if queue:
             return f" -q {shlex.quote(queue)}"
         else:
