@@ -80,6 +80,21 @@ class ExecutorSettings(ExecutorSettingsBase):
             "required": False,
         },
     )
+    mem_env: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Name of an environment variable whose value is used as an "
+            "LSF resource requirement, passed verbatim as the 'bsub -R' "
+            "argument (the plugin handles the quoting). As with the other *_env "
+            "settings, this is the *name* of the environment variable to read. "
+            "The value should be a complete requirement string, e.g. "
+            "'rusage[mem=1G]'. When set (and the variable has a value) it is "
+            "used for every job, taking precedence over the computed "
+            "'mem_mb'/'mem_mb_per_cpu' request. This avoids having to "
+            "hand-quote '-R \"rusage[mem=...]\"' via lsf_extra.",
+            "required": False,
+        },
+    )
 
 
 # Required:
@@ -158,9 +173,9 @@ class Executor(RemoteExecutor):
             self.run_uuid,
             log_folder,
             wildcard_str_job,
-            prefix=resolve_env_value(getattr(settings, "jobname_prefix_env", None)),
-            suffix=resolve_env_value(getattr(settings, "jobname_suffix_env", None)),
-            include_default=not getattr(settings, "jobname_no_default", False),
+            prefix=resolve_env_value(settings.jobname_prefix_env),
+            suffix=resolve_env_value(settings.jobname_suffix_env),
+            include_default=not settings.jobname_no_default,
         )
 
         lsf_logfile = os.path.abspath(
@@ -198,9 +213,15 @@ class Executor(RemoteExecutor):
             )
 
         call += f" -n {self.get_cpus(job)}"
-        mem_ = self.get_mem(job)
-        if mem_:
-            call += f" -R rusage[mem={mem_}]"
+        # if a resource requirement is provided via the configured env var, use
+        # it as the '-R' argument verbatim; otherwise use the computed request
+        mem_env_value = resolve_env_value(self.executor_settings.mem_env)
+        if mem_env_value:
+            call += f" -R {shlex.quote(mem_env_value)}"
+        else:
+            mem_ = self.get_mem(job)
+            if mem_:
+                call += f" -R rusage[mem={mem_}]"
         call += f" -R span[{self.get_span(job)}]"
 
         if job.resources.get("lsf_extra", False):
@@ -667,9 +688,7 @@ class Executor(RemoteExecutor):
         Returns an empty string if none of these yields a queue.
         """
         lsf_queue = job.resources.get("lsf_queue")
-        env_queue = resolve_env_value(
-            getattr(self.executor_settings, "queue_env", None)
-        )
+        env_queue = resolve_env_value(self.executor_settings.queue_env)
         # Only fall back to (and warn about) the cluster default queue when
         # neither the resource nor the configured env variable provides one.
         if lsf_queue or env_queue:

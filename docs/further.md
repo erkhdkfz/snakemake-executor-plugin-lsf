@@ -201,3 +201,32 @@ precedence:
 For example, with `--lsf-queue-env LSF_QUEUE` and `LSF_QUEUE=gpu` exported, all
 rules without an explicit `lsf_queue` resource are submitted with `-q gpu`.
 
+## Setting the memory from an environment variable
+
+The memory (and any other `-R` resource requirement) can likewise come from an
+environment variable, configured via `--lsf-mem-env`:
+
+| Setting           | Effect                                                                                       |
+|-------------------|----------------------------------------------------------------------------------------------|
+| `--lsf-mem-env`   | *Name* of an environment variable whose value is used verbatim as the `bsub -R` argument.    |
+
+The value is a **complete requirement string** (e.g. `rusage[mem=1G]`) and is
+passed straight to `bsub -R`, with the plugin handling the quoting. When the
+variable is set (and non-empty) it is used for every job, taking precedence over
+the computed `mem_mb` / `mem_mb_per_cpu` request; when it is unset, memory works
+exactly as before.
+
+This replaces the awkward hand-quoted form you would otherwise need via
+`lsf_extra`:
+
+```yaml
+# before: fragile triple-nested quoting
+lsf_extra: "'-R \"rusage[mem=$LSF_MEM]\"'"
+
+# after: just name the env var
+lsf-mem-env: "LSF_MEM"
+```
+
+With `LSF_MEM="rusage[mem=1G]"` exported, jobs are submitted with
+`-R 'rusage[mem=1G]'`.
+
