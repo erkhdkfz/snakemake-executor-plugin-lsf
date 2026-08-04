@@ -5,7 +5,14 @@ import pytest
 import snakemake.common.tests
 from snakemake_interface_executor_plugins.settings import ExecutorSettingsBase
 
-from snakemake_executor_plugin_lsf import Executor, build_jobname, resolve_env_value
+from snakemake_executor_plugin_lsf import (
+    Executor,
+    build_jobname,
+    collect_bind_dirs,
+    export_apptainer_bind,
+    resolve_env_value,
+    wrap_with_apptainer,
+)
 
 
 class TestWorkflowsBase(snakemake.common.tests.TestWorkflowsLocalStorageBase):
@@ -202,3 +209,164 @@ class TestGetQueueArg:
         ex = self._make_executor(queue_env="Q")
         job = self._make_job()
         assert Executor.get_queue_arg(ex, job) == " -q 'we ird'"
+
+
+class TestWrapWithApptainer:
+    """Unit tests for wrapping the worker command in an Apptainer container.
+
+    The helper assumes an image is configured (the "no image" check lives in
+    the caller), so it is always called with a real image here.
+    """
+
+    def test_basic_wrap(self):
+        cmd = "python -m snakemake --mode remote"
+        assert (
+            wrap_with_apptainer(cmd, "/img/snakemake.sif")
+            == "apptainer exec /img/snakemake.sif bash -c "
+            "'python -m snakemake --mode remote'"
+        )
+
+    def test_wrap_with_args(self):
+        cmd = "python -m snakemake --mode remote"
+        assert (
+            wrap_with_apptainer(cmd, "/img/snakemake.sif", "--bind /projects")
+            == "apptainer exec --bind /projects /img/snakemake.sif bash -c "
+            "'python -m snakemake --mode remote'"
+        )
+
+    def test_precommand_runs_inside_container(self):
+        # A precommand chained with && must be inside the bash -c, not split
+        # off onto the host.
+        cmd = "source activate env && python -m snakemake"
+        wrapped = wrap_with_apptainer(cmd, "/img/snakemake.sif")
+        assert wrapped == (
+            "apptainer exec /img/snakemake.sif bash -c "
+            "'source activate env && python -m snakemake'"
+        )
+        # the '&&' is inside the single-quoted bash -c argument
+        assert wrapped.endswith("&& python -m snakemake'")
+
+    def test_single_quotes_are_escaped(self):
+        # A single quote in the command must be escaped for the surrounding
+        # single-quoted bash -c argument.
+        cmd = "echo 'hi'"
+        assert (
+            wrap_with_apptainer(cmd, "/img/snakemake.sif")
+            == "apptainer exec /img/snakemake.sif bash -c 'echo '\\''hi'\\'''"
+        )
+
+    def test_image_path_with_space_is_quoted(self):
+        cmd = "python -m snakemake"
+        assert (
+            wrap_with_apptainer(cmd, "/my images/snakemake.sif")
+            == "apptainer exec '/my images/snakemake.sif' bash -c "
+            "'python -m snakemake'"
+        )
+
+    def test_bind_dirs_set_both_env_vars(self):
+        # bind_dirs must be exported via APPTAINER_BIND (the container this
+        # plugin starts) and APPTAINERENV_APPTAINER_BIND (propagated to a
+        # nested container).
+        cmd = "python -m snakemake"
+        wrapped = wrap_with_apptainer(
+            cmd, "/img/snakemake.sif", bind_dirs=["/omics", "/projects"]
+        )
+        assert wrapped == (
+            "APPTAINER_BIND=/omics,/projects "
+            "APPTAINERENV_APPTAINER_BIND=/omics,/projects "
+            "apptainer exec /img/snakemake.sif bash -c 'python -m snakemake'"
+        )
+
+    def test_bind_dirs_combine_with_apptainer_args(self):
+        cmd = "python -m snakemake"
+        wrapped = wrap_with_apptainer(
+            cmd,
+            "/img/snakemake.sif",
+            apptainer_args="--nv",
+            bind_dirs=["/omics"],
+        )
+        assert wrapped == (
+            "APPTAINER_BIND=/omics APPTAINERENV_APPTAINER_BIND=/omics "
+            "apptainer exec --nv /img/snakemake.sif "
+            "bash -c 'python -m snakemake'"
+        )
+
+    def test_empty_bind_dirs_add_no_env(self):
+        cmd = "python -m snakemake"
+        wrapped = wrap_with_apptainer(cmd, "/img/snakemake.sif", bind_dirs=[])
+        assert "APPTAINER_BIND" not in wrapped
+        assert wrapped.startswith("apptainer exec ")
+
+
+class TestCollectBindDirs:
+    """Unit tests for deriving container bind directories from job files."""
+
+    def test_empty(self):
+        assert collect_bind_dirs([]) == []
+        assert collect_bind_dirs(["", None]) == []
+
+    def test_dir_of_existing_files(self, tmp_path):
+        d = tmp_path / "data"
+        d.mkdir()
+        f1 = d / "a.txt"
+        f1.write_text("x")
+        result = collect_bind_dirs([str(f1)])
+        assert result == [str(d.resolve())]
+
+    def test_deduplicates(self, tmp_path):
+        d = tmp_path / "data"
+        d.mkdir()
+        (d / "a.txt").write_text("x")
+        (d / "b.txt").write_text("y")
+        result = collect_bind_dirs([str(d / "a.txt"), str(d / "b.txt")])
+        assert result == [str(d.resolve())]
+
+    def test_nonexistent_output_walks_to_existing_ancestor(self, tmp_path):
+        d = tmp_path / "results"
+        d.mkdir()
+        # output file (and its immediate dir) do not exist yet
+        out = d / "sub" / "deeper" / "out.txt"
+        result = collect_bind_dirs([str(out)])
+        assert result == [str(d.resolve())]
+
+    def test_symlink_target_dir_is_included(self, tmp_path):
+        real = tmp_path / "real"
+        real.mkdir()
+        target = real / "data.txt"
+        target.write_text("x")
+        linkdir = tmp_path / "links"
+        linkdir.mkdir()
+        link = linkdir / "data.txt"
+        link.symlink_to(target)
+        result = collect_bind_dirs([str(link)])
+        # both the symlink's directory and the real target's directory
+        assert str(linkdir.resolve()) in result
+        assert str(real.resolve()) in result
+
+
+class TestExportApptainerBind:
+    """Unit tests for exporting binds when the plugin does NOT wrap the job.
+
+    Covers the case where no --lsf-apptainer-image is set but a rule runs
+    itself in an Apptainer container (a `container:` directive).
+    """
+
+    def test_no_bind_dirs_unchanged(self):
+        cmd = "python -m snakemake"
+        assert export_apptainer_bind(cmd, None) == cmd
+        assert export_apptainer_bind(cmd, []) == cmd
+
+    def test_exports_both_binds(self):
+        cmd = "python -m snakemake"
+        assert export_apptainer_bind(cmd, ["/omics", "/projects"]) == (
+            "export APPTAINER_BIND=/omics,/projects; "
+            "export APPTAINERENV_APPTAINER_BIND=/omics,/projects; "
+            "python -m snakemake"
+        )
+
+    def test_export_applies_across_precommand_and(self):
+        # `export ...;` (not `VAR=val cmd`) so the binds also apply to the part
+        # after a precommand's `&&`.
+        result = export_apptainer_bind("act && python -m snakemake", ["/omics"])
+        assert result.startswith("export APPTAINER_BIND=/omics; ")
+        assert result.endswith("act && python -m snakemake")

@@ -201,6 +201,88 @@ precedence:
 For example, with `--lsf-queue-env LSF_QUEUE` and `LSF_QUEUE=gpu` exported, all
 rules without an explicit `lsf_queue` resource are submitted with `-q gpu`.
 
+## Running each job inside an Apptainer container
+
+If Snakemake is **not** installed on your compute nodes (and cannot be, e.g.
+because it must not live on the shared filesystem), you can run every job inside
+an Apptainer/Singularity image that contains Snakemake. Point the plugin at a
+`.sif` image with `--lsf-apptainer-image`:
+
+| Setting                   | Effect                                                                     |
+|---------------------------|----------------------------------------------------------------------------|
+| `--lsf-apptainer-image`     | Path/URI of an image (e.g. a `.sif`) in which each job runs.               |
+| `--lsf-apptainer-args`      | Extra args for `apptainer exec` (only used with the image), e.g. binds.    |
+| `--lsf-apptainer-automount` | Auto-bind the directories of each job's input/output/log files.           |
+
+When an image is set, the submitted command is wrapped as:
+
+```
+apptainer exec <apptainer-args> <image> bash -c '<the snakemake job command>'
+```
+
+so the whole step — including the spawned `python -m snakemake` worker — runs
+inside the container. Because the data lives on a shared filesystem, keep using
+the default (shared-FS) behaviour; only the *software* comes from the image.
+The shared paths must be visible inside the container: Apptainer binds `$HOME`,
+`$PWD` and `/tmp` by default, so use `--lsf-apptainer-args` for anything else.
+
+Example profile (`config.yaml`):
+
+```yaml
+executor: lsf
+jobs: 100
+lsf-apptainer-image: "/shared/images/snakemake.sif"
+lsf-apptainer-args: "--bind /projects --bind /scratch"
+```
+
+### Data outside the working directory: `--lsf-apptainer-automount`
+
+By default a container only sees `$HOME`, `$PWD` (the workdir) and `/tmp`, so if
+your input/output files live at absolute paths **outside** the working directory
+they are invisible inside the container and the step fails to find them. You can
+list them by hand with `--lsf-apptainer-args "--bind /omics --bind /projects"`,
+but `--lsf-apptainer-automount` does it for you: for each job it binds the
+directories holding that job's `input`, `output` and `log` files (this mirrors
+Nextflow's `autoMounts`).
+
+It works by exporting two environment variables for the job, so the data is
+visible in **any** Apptainer container the step runs in:
+
+- `APPTAINER_BIND=<dirs>` — makes the directories visible in the container this
+  plugin starts (`--lsf-apptainer-image`) **and** in a container that a rule
+  launches itself via a `container:` directive — even when
+  `--lsf-apptainer-image` is *not* set.
+- `APPTAINERENV_APPTAINER_BIND=<dirs>` — propagates the same binds one level
+  deeper, into a container nested inside another (e.g. a rule `container:`
+  running inside the `--lsf-apptainer-image` container).
+
+This means you can use `--lsf-apptainer-automount` on its own — without
+`--lsf-apptainer-image` — purely to feed the binds to rule-level `container:`
+directives (run with `--sdm apptainer`).
+
+Symlinked inputs also get their real target directory bound, and output paths
+that don't exist yet are resolved to their nearest existing parent directory.
+
+```yaml
+executor: lsf
+jobs: 100
+lsf-apptainer-image: "/shared/images/snakemake.sif"
+lsf-apptainer-automount: true
+```
+
+Requirements:
+
+- **Apptainer/Singularity** must be available on the compute nodes (it is on
+  most HPC systems).
+- The **image** must contain Snakemake (ideally the same version as the head
+  node) plus your rules' dependencies and any storage/interface plugins the
+  workflow uses.
+- This differs from Snakemake's built-in `--software-deployment-method
+  apptainer`: that runs the *rule* inside a container from *within* an
+  already-running Snakemake, which cannot help when Snakemake is missing on the
+  node. This setting wraps the job at submission time instead, so the node only
+  needs Apptainer.
+
 ## Setting the memory from an environment variable
 
 The memory (and any other `-R` resource requirement) can likewise come from an

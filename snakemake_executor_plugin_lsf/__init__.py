@@ -95,6 +95,49 @@ class ExecutorSettings(ExecutorSettingsBase):
             "required": False,
         },
     )
+    apptainer_image: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Path to (or URI of) an Apptainer/Singularity image (e.g. a "
+            ".sif file) in which each submitted job should run. When set, the "
+            "job command is wrapped as `apptainer exec <image> bash -c '<job>'`, "
+            "so the whole step (including the spawned Snakemake process) runs "
+            "inside the container. Use this when Snakemake is not installed on "
+            "the compute nodes but is available in the image. The data/working "
+            "directory must be reachable inside the container (see "
+            "--lsf-apptainer-args for bind mounts). Leave unset to run jobs "
+            "directly on the node.",
+            "required": False,
+        },
+    )
+    apptainer_args: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Extra arguments inserted into the `apptainer exec` call "
+            "(only used when --lsf-apptainer-image is set), e.g. bind mounts: "
+            "'--bind /projects --bind /scratch'. Apptainer binds $HOME, $PWD "
+            "and /tmp by default, so you mainly need this for additional shared "
+            "storage paths.",
+            "required": False,
+        },
+    )
+    apptainer_automount: bool = field(
+        default=False,
+        metadata={
+            "help": "Automatically bind-mount the directories of each job's "
+            "input, output and log files into any Apptainer container the job "
+            "runs in. This mirrors Nextflow's 'autoMounts' and is useful when "
+            "your data lives outside the working directory. It exports "
+            "APPTAINER_BIND (and APPTAINERENV_APPTAINER_BIND) for the job, so "
+            "the data is visible both in a container started via "
+            "--lsf-apptainer-image and in a container started by a rule's own "
+            "'container:' directive (with --sdm apptainer) even when "
+            "--lsf-apptainer-image is not set. Directories are bound at their "
+            "original host path; symlinked and not-yet-existing output paths "
+            "are resolved to their nearest existing parent directory.",
+            "required": False,
+        },
+    )
 
 
 # Required:
@@ -228,6 +271,28 @@ class Executor(RemoteExecutor):
             call += f" {job.resources.get('lsf_extra')}"
 
         exec_job = self.format_job_exec(job)
+        # optionally run the whole step inside an Apptainer container (e.g. when
+        # Snakemake is not installed on the compute nodes but is in the image)
+        apptainer_image = getattr(self.executor_settings, "apptainer_image", None)
+        bind_dirs = None
+        if getattr(self.executor_settings, "apptainer_automount", False):
+            # auto-bind the dirs holding this job's input/output/log files
+            bind_dirs = collect_bind_dirs(
+                list(job.input) + list(job.output) + list(job.log)
+            )
+        if apptainer_image:
+            # wrap the whole step in our container; bind_dirs go via the env
+            exec_job = wrap_with_apptainer(
+                exec_job,
+                apptainer_image,
+                getattr(self.executor_settings, "apptainer_args", None) or "",
+                bind_dirs=bind_dirs,
+            )
+        elif bind_dirs:
+            # we do not wrap, but a rule may run itself inside an Apptainer
+            # container (a `container:` directive); export the binds so that
+            # container can still see the job's data
+            exec_job = export_apptainer_bind(exec_job, bind_dirs)
 
         # ensure that workdir is set correctly
         call += f" -cwd {self.workflow.workdir_init}"
@@ -791,6 +856,99 @@ def resolve_env_value(env_var_name):
     if not env_var_name:
         return ""
     return os.environ.get(env_var_name, "")
+
+
+def collect_bind_dirs(paths):
+    """
+    Return the sorted, de-duplicated list of existing host directories that must
+    be bind-mounted so that the given file ``paths`` (a job's inputs, outputs
+    and logs) are visible inside a container.
+
+    For each path both its literal directory and its symlink-resolved directory
+    are considered (so a symlinked input and its real target are both mounted).
+    Because output paths may not exist yet, each directory is walked up to its
+    nearest existing ancestor. Empty entries are ignored.
+    """
+    dirs = set()
+    for p in paths:
+        if not p:
+            continue
+        p = str(p)
+        for candidate in (os.path.abspath(p), os.path.realpath(p)):
+            d = os.path.dirname(candidate)
+            # walk up to the nearest existing directory
+            while d and not os.path.isdir(d):
+                parent = os.path.dirname(d)
+                if parent == d:
+                    d = ""
+                    break
+                d = parent
+            if d and os.path.isdir(d):
+                dirs.add(d)
+    return sorted(dirs)
+
+
+def wrap_with_apptainer(exec_job, image, apptainer_args="", bind_dirs=None):
+    """
+    Wrap a worker command so it runs inside an Apptainer/Singularity container.
+
+    Assumes an image is configured -- the "no container image" check is the
+    caller's responsibility. Returns::
+
+        [APPTAINER_BIND=... APPTAINERENV_APPTAINER_BIND=...] \
+            apptainer exec [apptainer_args] <image> bash -c '<exec_job>'
+
+    ``bash -c`` is used so that a precommand chained with ``&&`` (as produced by
+    Snakemake's job command formatting) runs entirely inside the container
+    rather than having the ``&&`` split it on the host. Single quotes in
+    ``exec_job`` are escaped for the surrounding single-quoted ``bash -c``
+    argument.
+
+    When ``bind_dirs`` is given, the directories are exported via
+    ``APPTAINER_BIND`` (applied to the container started here) and
+    ``APPTAINERENV_APPTAINER_BIND`` (propagated so a nested container started by
+    a rule's ``container:`` directive inherits the same binds). Mounting via the
+    environment lets both container layers pick the binds up.
+
+    Note: as with the un-wrapped command, the result is embedded in the outer
+    double-quoted ``bsub "..."`` string, so double quotes / ``$`` inside
+    ``exec_job`` carry the same caveats as before.
+    """
+    # escape single quotes for the single-quoted `bash -c '...'` argument
+    inner = exec_job.replace("'", "'\\''")
+    prefix = f"{apptainer_args} " if apptainer_args else ""
+    env_prefix = ""
+    if bind_dirs:
+        binds = shlex.quote(",".join(bind_dirs))
+        env_prefix = f"APPTAINER_BIND={binds} APPTAINERENV_APPTAINER_BIND={binds} "
+    return (
+        f"{env_prefix}apptainer exec {prefix}{shlex.quote(image)} " f"bash -c '{inner}'"
+    )
+
+
+def export_apptainer_bind(exec_job, bind_dirs):
+    """
+    Prepend ``export APPTAINER_BIND=...`` to a worker command that this plugin
+    does *not* wrap in a container.
+
+    This covers the case where no ``--lsf-apptainer-image`` is configured but a
+    workflow rule runs itself inside an Apptainer container (via a ``container:``
+    directive with ``--sdm apptainer``). Exporting the binds into the worker's
+    environment means the container that Snakemake launches for that rule picks
+    them up (Apptainer reads ``APPTAINER_BIND`` from the environment) and can see
+    the job's input/output directories, even though we wrap nothing ourselves.
+
+    Returns ``exec_job`` unchanged when ``bind_dirs`` is empty. ``export ...;``
+    (rather than a ``VAR=val cmd`` prefix) is used so the binds apply to the
+    whole command, including a precommand chained with ``&&``.
+    """
+    if not bind_dirs:
+        return exec_job
+    binds = shlex.quote(",".join(bind_dirs))
+    return (
+        f"export APPTAINER_BIND={binds}; "
+        f"export APPTAINERENV_APPTAINER_BIND={binds}; {exec_job}"
+    )
 
 
 def build_jobname(
