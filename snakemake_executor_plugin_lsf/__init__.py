@@ -128,8 +128,10 @@ class ExecutorSettings(ExecutorSettingsBase):
             "input, output and log files into any Apptainer container the job "
             "runs in. This mirrors Nextflow's 'autoMounts' and is useful when "
             "your data lives outside the working directory. It exports "
-            "APPTAINER_BIND (and APPTAINERENV_APPTAINER_BIND) for the job, so "
-            "the data is visible both in a container started via "
+            "APPTAINER_BIND / SINGULARITY_BIND (and their APPTAINERENV_ / "
+            "SINGULARITYENV_ variants) for the job, so the binds are honored "
+            "whether the runtime is Apptainer or SingularityCE and the data is "
+            "visible both in a container started via "
             "--lsf-apptainer-image and in a container started by a rule's own "
             "'container:' directive (with --sdm apptainer) even when "
             "--lsf-apptainer-image is not set. Directories are bound at their "
@@ -858,6 +860,23 @@ def resolve_env_value(env_var_name):
     return os.environ.get(env_var_name, "")
 
 
+# Environment variables used to pass bind mounts to the container runtime.
+# Snakemake always shells out to the ``singularity`` command (see
+# snakemake/deployment/singularity.py). On systems where that binary is
+# Apptainer it reads ``APPTAINER_BIND``; where it is SingularityCE / classic
+# Singularity it reads ``SINGULARITY_BIND`` and ignores ``APPTAINER_BIND``. We
+# therefore set both families so the binds are honored regardless of which
+# runtime is installed. The ``*ENV_*`` prefixed variants inject the same value
+# into the container's own environment so a nested container (a rule's
+# ``container:`` directive) inherits the binds too.
+BIND_ENV_VARS = (
+    "APPTAINER_BIND",
+    "APPTAINERENV_APPTAINER_BIND",
+    "SINGULARITY_BIND",
+    "SINGULARITYENV_SINGULARITY_BIND",
+)
+
+
 def collect_bind_dirs(paths):
     """
     Return the sorted, de-duplicated list of existing host directories that must
@@ -905,9 +924,11 @@ def wrap_with_apptainer(exec_job, image, apptainer_args="", bind_dirs=None):
     argument.
 
     When ``bind_dirs`` is given, the directories are exported via
-    ``APPTAINER_BIND`` (applied to the container started here) and
-    ``APPTAINERENV_APPTAINER_BIND`` (propagated so a nested container started by
-    a rule's ``container:`` directive inherits the same binds). Mounting via the
+    ``APPTAINER_BIND`` / ``SINGULARITY_BIND`` (applied to the container started
+    here) and their ``APPTAINERENV_`` / ``SINGULARITYENV_`` variants (propagated
+    so a nested container started by a rule's ``container:`` directive inherits
+    the same binds). Both variable families are set so the binds are honored
+    whether the runtime is Apptainer or SingularityCE. Mounting via the
     environment lets both container layers pick the binds up.
 
     Note: as with the un-wrapped command, the result is embedded in the outer
@@ -920,7 +941,7 @@ def wrap_with_apptainer(exec_job, image, apptainer_args="", bind_dirs=None):
     env_prefix = ""
     if bind_dirs:
         binds = shlex.quote(",".join(bind_dirs))
-        env_prefix = f"APPTAINER_BIND={binds} APPTAINERENV_APPTAINER_BIND={binds} "
+        env_prefix = "".join(f"{var}={binds} " for var in BIND_ENV_VARS)
     return (
         f"{env_prefix}apptainer exec {prefix}{shlex.quote(image)} " f"bash -c '{inner}'"
     )
@@ -932,11 +953,12 @@ def export_apptainer_bind(exec_job, bind_dirs):
     does *not* wrap in a container.
 
     This covers the case where no ``--lsf-apptainer-image`` is configured but a
-    workflow rule runs itself inside an Apptainer container (via a ``container:``
-    directive with ``--sdm apptainer``). Exporting the binds into the worker's
-    environment means the container that Snakemake launches for that rule picks
-    them up (Apptainer reads ``APPTAINER_BIND`` from the environment) and can see
-    the job's input/output directories, even though we wrap nothing ourselves.
+    workflow rule runs itself inside an Apptainer/Singularity container (via a
+    ``container:`` directive with ``--sdm apptainer``). Exporting the binds into
+    the worker's environment means the container that Snakemake launches for that
+    rule picks them up (the runtime reads ``APPTAINER_BIND`` / ``SINGULARITY_BIND``
+    from the environment) and can see the job's input/output directories, even
+    though we wrap nothing ourselves.
 
     Returns ``exec_job`` unchanged when ``bind_dirs`` is empty. ``export ...;``
     (rather than a ``VAR=val cmd`` prefix) is used so the binds apply to the
@@ -945,10 +967,8 @@ def export_apptainer_bind(exec_job, bind_dirs):
     if not bind_dirs:
         return exec_job
     binds = shlex.quote(",".join(bind_dirs))
-    return (
-        f"export APPTAINER_BIND={binds}; "
-        f"export APPTAINERENV_APPTAINER_BIND={binds}; {exec_job}"
-    )
+    exports = "".join(f"export {var}={binds}; " for var in BIND_ENV_VARS)
+    return f"{exports}{exec_job}"
 
 
 def build_jobname(

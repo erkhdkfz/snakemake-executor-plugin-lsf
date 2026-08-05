@@ -263,10 +263,11 @@ class TestWrapWithApptainer:
             "'python -m snakemake'"
         )
 
-    def test_bind_dirs_set_both_env_vars(self):
-        # bind_dirs must be exported via APPTAINER_BIND (the container this
-        # plugin starts) and APPTAINERENV_APPTAINER_BIND (propagated to a
-        # nested container).
+    def test_bind_dirs_set_all_env_vars(self):
+        # bind_dirs must be exported for both the Apptainer and SingularityCE
+        # runtimes: APPTAINER_BIND / SINGULARITY_BIND (the container this plugin
+        # starts) and their APPTAINERENV_ / SINGULARITYENV_ variants (propagated
+        # to a nested container).
         cmd = "python -m snakemake"
         wrapped = wrap_with_apptainer(
             cmd, "/img/snakemake.sif", bind_dirs=["/omics", "/projects"]
@@ -274,6 +275,8 @@ class TestWrapWithApptainer:
         assert wrapped == (
             "APPTAINER_BIND=/omics,/projects "
             "APPTAINERENV_APPTAINER_BIND=/omics,/projects "
+            "SINGULARITY_BIND=/omics,/projects "
+            "SINGULARITYENV_SINGULARITY_BIND=/omics,/projects "
             "apptainer exec /img/snakemake.sif bash -c 'python -m snakemake'"
         )
 
@@ -287,6 +290,7 @@ class TestWrapWithApptainer:
         )
         assert wrapped == (
             "APPTAINER_BIND=/omics APPTAINERENV_APPTAINER_BIND=/omics "
+            "SINGULARITY_BIND=/omics SINGULARITYENV_SINGULARITY_BIND=/omics "
             "apptainer exec --nv /img/snakemake.sif "
             "bash -c 'python -m snakemake'"
         )
@@ -356,11 +360,13 @@ class TestExportApptainerBind:
         assert export_apptainer_bind(cmd, None) == cmd
         assert export_apptainer_bind(cmd, []) == cmd
 
-    def test_exports_both_binds(self):
+    def test_exports_all_binds(self):
         cmd = "python -m snakemake"
         assert export_apptainer_bind(cmd, ["/omics", "/projects"]) == (
             "export APPTAINER_BIND=/omics,/projects; "
             "export APPTAINERENV_APPTAINER_BIND=/omics,/projects; "
+            "export SINGULARITY_BIND=/omics,/projects; "
+            "export SINGULARITYENV_SINGULARITY_BIND=/omics,/projects; "
             "python -m snakemake"
         )
 
