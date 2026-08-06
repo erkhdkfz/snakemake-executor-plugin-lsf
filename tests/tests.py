@@ -363,16 +363,23 @@ class TestExportApptainerBind:
     def test_exports_all_binds(self):
         cmd = "python -m snakemake"
         assert export_apptainer_bind(cmd, ["/omics", "/projects"]) == (
-            "export APPTAINER_BIND=/omics,/projects; "
+            "(export APPTAINER_BIND=/omics,/projects; "
             "export APPTAINERENV_APPTAINER_BIND=/omics,/projects; "
             "export SINGULARITY_BIND=/omics,/projects; "
             "export SINGULARITYENV_SINGULARITY_BIND=/omics,/projects; "
-            "python -m snakemake"
+            "python -m snakemake)"
         )
 
+    def test_binds_scoped_to_subshell(self):
+        # the exports are wrapped in a subshell so they do not leak into the
+        # surrounding job shell.
+        result = export_apptainer_bind("python -m snakemake", ["/omics"])
+        assert result.startswith("(export APPTAINER_BIND=/omics; ")
+        assert result.endswith(")")
+
     def test_export_applies_across_precommand_and(self):
-        # `export ...;` (not `VAR=val cmd`) so the binds also apply to the part
-        # after a precommand's `&&`.
+        # the subshell wrapping (not a `VAR=val cmd` prefix) means the binds
+        # also apply to the part after a precommand's `&&`.
         result = export_apptainer_bind("act && python -m snakemake", ["/omics"])
-        assert result.startswith("export APPTAINER_BIND=/omics; ")
-        assert result.endswith("act && python -m snakemake")
+        assert result.startswith("(export APPTAINER_BIND=/omics; ")
+        assert result.endswith("act && python -m snakemake)")

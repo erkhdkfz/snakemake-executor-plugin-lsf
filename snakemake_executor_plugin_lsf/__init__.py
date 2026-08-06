@@ -175,6 +175,27 @@ class Executor(RemoteExecutor):
         self._fallback_queue = None
         self.lsf_config = self.get_lsf_config()
 
+    def get_python_executable(self):
+        """
+        Choose the Python interpreter that runs the spawned Snakemake worker.
+
+        The default (``RemoteExecutor.get_python_executable``) returns
+        ``sys.executable`` -- the *submitting host's* interpreter, by absolute
+        path -- whenever ``software-deployment`` is part of ``--shared-fs-usage``.
+        When the whole step is wrapped in our Apptainer image that path points
+        at the host's (venv) Python, which is not a valid interpreter inside the
+        container, so the job exits non-zero.
+
+        When ``--lsf-apptainer-image`` is set the worker must instead use the
+        container's own ``python`` (which is where Snakemake is installed -- the
+        very reason for using the image), so we force a bare ``python`` and let
+        the container's ``PATH`` resolve it. Without the image we keep the
+        upstream behaviour.
+        """
+        if getattr(self.executor_settings, "apptainer_image", None):
+            return "python3"
+        return super().get_python_executable()
+
     def run_job(self, job: JobExecutorInterface):
         # Implement here how to run a job.
         # You can access the job's resources, etc.
@@ -949,26 +970,31 @@ def wrap_with_apptainer(exec_job, image, apptainer_args="", bind_dirs=None):
 
 def export_apptainer_bind(exec_job, bind_dirs):
     """
-    Prepend ``export APPTAINER_BIND=...`` to a worker command that this plugin
+    Scope the bind environment variables to a worker command that this plugin
     does *not* wrap in a container.
 
     This covers the case where no ``--lsf-apptainer-image`` is configured but a
     workflow rule runs itself inside an Apptainer/Singularity container (via a
-    ``container:`` directive with ``--sdm apptainer``). Exporting the binds into
-    the worker's environment means the container that Snakemake launches for that
+    ``container:`` directive with ``--sdm apptainer``). Making the binds
+    available to the worker means the container that Snakemake launches for that
     rule picks them up (the runtime reads ``APPTAINER_BIND`` / ``SINGULARITY_BIND``
     from the environment) and can see the job's input/output directories, even
     though we wrap nothing ourselves.
 
-    Returns ``exec_job`` unchanged when ``bind_dirs`` is empty. ``export ...;``
-    (rather than a ``VAR=val cmd`` prefix) is used so the binds apply to the
-    whole command, including a precommand chained with ``&&``.
+    The exports are wrapped in a subshell -- ``(export ...; <exec_job>)`` -- so
+    that they are confined to this one job command rather than leaking into the
+    surrounding job shell, while still being inherited by the ``singularity``
+    subprocess Snakemake spawns. A subshell (rather than a bare ``VAR=val cmd``
+    prefix) is used so the binds also apply to the part of the command after a
+    precommand's ``&&``.
+
+    Returns ``exec_job`` unchanged when ``bind_dirs`` is empty.
     """
     if not bind_dirs:
         return exec_job
     binds = shlex.quote(",".join(bind_dirs))
     exports = "".join(f"export {var}={binds}; " for var in BIND_ENV_VARS)
-    return f"{exports}{exec_job}"
+    return f"({exports}{exec_job})"
 
 
 def build_jobname(
