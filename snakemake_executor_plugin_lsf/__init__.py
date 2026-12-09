@@ -110,6 +110,23 @@ class ExecutorSettings(ExecutorSettingsBase):
             "required": False,
         },
     )
+    apptainer_python: Optional[str] = field(
+        default="python3",
+        metadata={
+            "help": "Name of (or absolute path to) the Python interpreter used "
+            "to launch the spawned Snakemake worker *inside* the Apptainer image "
+            "(only used when --lsf-apptainer-image is set); Snakemake is invoked "
+            "as `<interpreter> -m snakemake ...`. The default 'python3' suits "
+            "images where that name maps to a Python that has Snakemake "
+            "installed. Override it when the image's 'python3' is not the right "
+            "one -- e.g. on RHEL/Rocky 9 the base 'python3' is 3.9, too old for "
+            "Snakemake 8+, so if you install Snakemake under python3.11 you must "
+            "set this to 'python3.11' (or the absolute path of that "
+            "interpreter). The container's Snakemake version should match the "
+            "submitting host's, since the host builds the worker command line.",
+            "required": False,
+        },
+    )
     apptainer_args: Optional[str] = field(
         default=None,
         metadata={
@@ -187,13 +204,19 @@ class Executor(RemoteExecutor):
         container, so the job exits non-zero.
 
         When ``--lsf-apptainer-image`` is set the worker must instead use the
-        container's own ``python`` (which is where Snakemake is installed -- the
-        very reason for using the image), so we force a bare ``python`` and let
-        the container's ``PATH`` resolve it. Without the image we keep the
-        upstream behaviour.
+        container's own interpreter (which is where Snakemake is installed --
+        the very reason for using the image). We use ``--lsf-apptainer-python``
+        (default ``python3``) and let the container's ``PATH`` resolve it. Note
+        that on some distributions (e.g. RHEL/Rocky 9) the base ``python3`` is
+        3.9, which is too old for Snakemake 8+, so the setting may need to point
+        at a newer interpreter such as ``python3.11``. Without the image we keep
+        the upstream behaviour.
         """
         if getattr(self.executor_settings, "apptainer_image", None):
-            return "python3"
+            return (
+                getattr(self.executor_settings, "apptainer_python", None)
+                or "python3"
+            )
         return super().get_python_executable()
 
     def run_job(self, job: JobExecutorInterface):
@@ -321,7 +344,10 @@ class Executor(RemoteExecutor):
         call += f" -cwd {self.workflow.workdir_init}"
         # and finally the job to execute with all the snakemake parameters
         # TODO do I need an equivalent to --wrap?
-        call += f' "{exec_job}"'
+        # shlex.quote (rather than wrapping in double quotes) so that quotes, "$" and
+        # backslashes inside the job (e.g. `--apptainer-args "--bind a --bind b"` or
+        # the `bash -c '...'` apptainer wrapper) reach bsub verbatim.
+        call += f" {shlex.quote(exec_job)}"
 
         self.logger.debug(f"bsub call: {call}")
         try:
@@ -952,9 +978,9 @@ def wrap_with_apptainer(exec_job, image, apptainer_args="", bind_dirs=None):
     whether the runtime is Apptainer or SingularityCE. Mounting via the
     environment lets both container layers pick the binds up.
 
-    Note: as with the un-wrapped command, the result is embedded in the outer
-    double-quoted ``bsub "..."`` string, so double quotes / ``$`` inside
-    ``exec_job`` carry the same caveats as before.
+    Note: the result is passed to ``bsub`` as a single ``shlex.quote``-d
+    argument, so quotes, ``$`` and backslashes inside ``exec_job`` reach the
+    job shell verbatim.
     """
     # escape single quotes for the single-quoted `bash -c '...'` argument
     inner = exec_job.replace("'", "'\\''")
