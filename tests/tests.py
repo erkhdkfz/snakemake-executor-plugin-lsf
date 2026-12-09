@@ -1,3 +1,5 @@
+from snakemake_interface_common.exceptions import WorkflowError
+import os
 from types import SimpleNamespace
 from typing import Optional
 
@@ -9,10 +11,15 @@ from snakemake_executor_plugin_lsf import (
     Executor,
     build_jobname,
     collect_bind_dirs,
+    config_path_values,
+    resolve_apptainer_image,
+    validate_apptainer_paths,
+    workflow_bind_dirs,
     export_apptainer_bind,
     resolve_env_value,
     wrap_with_apptainer,
 )
+
 
 
 class TestWorkflowsBase(snakemake.common.tests.TestWorkflowsLocalStorageBase):
@@ -383,3 +390,108 @@ class TestExportApptainerBind:
         result = export_apptainer_bind("act && python -m snakemake", ["/omics"])
         assert result.startswith("(export APPTAINER_BIND=/omics; ")
         assert result.endswith("act && python -m snakemake)")
+
+
+class TestWorkflowBindDirs:
+    """The automount also covers what the workflow itself needs, not only job files."""
+
+    @staticmethod
+    def _workflow(tmp_path, config, **extra):
+        code = tmp_path / "install" / "workflow"
+        code.mkdir(parents=True)
+        (code / "Snakefile").write_text("")
+        run = tmp_path / "data" / "run" / "r1"
+        run.mkdir(parents=True)
+        return SimpleNamespace(
+            workdir_init=str(run),
+            main_snakefile=str(code / "Snakefile"),
+            deployment_settings=SimpleNamespace(apptainer_prefix=None),
+            config=config,
+            **extra,
+        )
+
+    def test_snakefile_dir_prefix_configfiles_and_source_cache(self, tmp_path):
+        prefix = tmp_path / "install" / "cache" / "apptainer"
+        prefix.mkdir(parents=True)
+        cfgdir = tmp_path / "data" / "run" / "r1"
+        cache = tmp_path / "data" / ".cache" / "snakemake"
+        cache.mkdir(parents=True)
+        wf = self._workflow(
+            tmp_path,
+            {},
+            configfiles=[str(cfgdir / "config.yaml")],
+            source_cache_path=cache / "source-cache",
+        )
+        wf.deployment_settings.apptainer_prefix = prefix
+        real = os.path.realpath
+        assert workflow_bind_dirs(wf) == sorted(
+            {
+                real(tmp_path / "install" / "workflow"),
+                real(prefix),
+                real(cfgdir),
+                real(cache),  # source-cache does not exist yet -> nearest existing ancestor
+            }
+        )
+
+    def test_config_values_that_are_paths_are_bound(self, tmp_path):
+        resources = tmp_path / "data" / "resources" / "ref_genome"
+        resources.mkdir(parents=True)
+        (resources / "genome.fasta").write_text(">c\nA\n")
+        sheet = tmp_path / "data" / "resources" / "sheet.csv"
+        sheet.write_text("a\n")
+        config = {
+            "reference_genome": "../../resources/ref_genome/genome.fasta",
+            "sample_sheet": str(sheet),
+            "nested": {"list": ["docker://debian:trixie-slim", "not a path"]},
+            "threads": 4,
+        }
+        dirs = workflow_bind_dirs(self._workflow(tmp_path, config))
+        real = os.path.realpath
+        assert real(resources) in dirs
+        assert real(sheet.parent) in dirs
+
+    def test_non_paths_urls_and_root_are_ignored(self, tmp_path):
+        wf = self._workflow(tmp_path, {"image": "docker://x/y", "root": "/", "n": 1})
+        dirs = workflow_bind_dirs(wf)
+        assert "/" not in dirs
+        assert list(config_path_values({"image": "docker://x/y", "n": 1}, str(tmp_path))) == []
+
+    def test_missing_optional_attributes_are_tolerated(self, tmp_path):
+        wf = SimpleNamespace(
+            workdir_init=str(tmp_path), main_snakefile=None, deployment_settings=None
+        )
+        assert workflow_bind_dirs(wf) == []
+
+
+class TestApptainerImageResolution:
+    def test_explicit_image_wins(self, monkeypatch):
+        monkeypatch.setenv("APPTAINER_CONTAINER", "/env.sif")
+        assert resolve_apptainer_image("/x.sif", "APPTAINER_CONTAINER") == "/x.sif"
+
+    def test_image_from_named_env_var(self, monkeypatch):
+        monkeypatch.setenv("APPTAINER_CONTAINER", "/env.sif")
+        assert resolve_apptainer_image(None, "APPTAINER_CONTAINER") == "/env.sif"
+
+    def test_nothing_configured_runs_directly(self):
+        assert resolve_apptainer_image(None, None) is None
+
+    def test_env_named_but_unset_raises_specific_error(self, monkeypatch):
+        monkeypatch.delenv("APPTAINER_CONTAINER", raising=False)
+        with pytest.raises(WorkflowError, match="APPTAINER_CONTAINER"):
+            resolve_apptainer_image(None, "APPTAINER_CONTAINER")
+
+    def test_missing_image_file_raises(self, tmp_path):
+        with pytest.raises(WorkflowError, match="does not exist"):
+            validate_apptainer_paths(str(tmp_path / "no.sif"), None)
+
+    def test_missing_prefix_raises(self, tmp_path):
+        image = tmp_path / "a.sif"
+        image.write_text("")
+        with pytest.raises(WorkflowError, match="prefix"):
+            validate_apptainer_paths(str(image), str(tmp_path / "nope"))
+
+    def test_uri_and_valid_paths_pass(self, tmp_path):
+        image = tmp_path / "a.sif"
+        image.write_text("")
+        validate_apptainer_paths("docker://debian", None)
+        validate_apptainer_paths(str(image), str(tmp_path))

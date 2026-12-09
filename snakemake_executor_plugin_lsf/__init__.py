@@ -110,6 +110,20 @@ class ExecutorSettings(ExecutorSettingsBase):
             "required": False,
         },
     )
+    apptainer_image_env: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Name of an environment variable whose value is the path of "
+            "the Apptainer image in which each job runs; used when "
+            "--lsf-apptainer-image is not set. As with the other '-env' "
+            "settings this is the *name* of the variable. Inside an Apptainer "
+            "container, Apptainer itself sets APPTAINER_CONTAINER to the path "
+            "of the running image, so '--lsf-apptainer-image-env "
+            "APPTAINER_CONTAINER' runs the jobs in the very image that runs "
+            "Snakemake, without any path in the profile.",
+            "required": False,
+        },
+    )
     apptainer_python: Optional[str] = field(
         default="python3",
         metadata={
@@ -143,8 +157,13 @@ class ExecutorSettings(ExecutorSettingsBase):
         metadata={
             "help": "Automatically bind-mount the directories of each job's "
             "input, output and log files into any Apptainer container the job "
-            "runs in. This mirrors Nextflow's 'autoMounts' and is useful when "
-            "your data lives outside the working directory. It exports "
+            "runs in, together with what the workflow itself needs: the "
+            "directory of the main Snakefile, the Apptainer image prefix, the "
+            "config file directories, Snakemake's source cache and the "
+            "files/directories that string values of the workflow config refer "
+            "to (e.g. a reference genome). This mirrors Nextflow's 'autoMounts' "
+            "and is useful when your data lives outside the working directory. "
+            "It exports "
             "APPTAINER_BIND / SINGULARITY_BIND (and their APPTAINERENV_ / "
             "SINGULARITYENV_ variants) for the job, so the binds are honored "
             "whether the runtime is Apptainer or SingularityCE and the data is "
@@ -190,6 +209,16 @@ class Executor(RemoteExecutor):
         self.run_uuid = str(uuid.uuid4())
         self._fallback_project_arg = None
         self._fallback_queue = None
+        self.apptainer_image = resolve_apptainer_image(
+            getattr(self.executor_settings, "apptainer_image", None),
+            getattr(self.executor_settings, "apptainer_image_env", None),
+        )
+        if self.apptainer_image:
+            deployment = getattr(self.workflow, "deployment_settings", None)
+            validate_apptainer_paths(
+                self.apptainer_image,
+                getattr(deployment, "apptainer_prefix", None),
+            )
         self.lsf_config = self.get_lsf_config()
 
     def get_python_executable(self):
@@ -212,7 +241,7 @@ class Executor(RemoteExecutor):
         at a newer interpreter such as ``python3.11``. Without the image we keep
         the upstream behaviour.
         """
-        if getattr(self.executor_settings, "apptainer_image", None):
+        if self.apptainer_image:
             return (
                 getattr(self.executor_settings, "apptainer_python", None)
                 or "python3"
@@ -319,12 +348,17 @@ class Executor(RemoteExecutor):
         exec_job = self.format_job_exec(job)
         # optionally run the whole step inside an Apptainer container (e.g. when
         # Snakemake is not installed on the compute nodes but is in the image)
-        apptainer_image = getattr(self.executor_settings, "apptainer_image", None)
+        apptainer_image = self.apptainer_image
         bind_dirs = None
         if getattr(self.executor_settings, "apptainer_automount", False):
             # auto-bind the dirs holding this job's input/output/log files
-            bind_dirs = collect_bind_dirs(
-                list(job.input) + list(job.output) + list(job.log)
+            bind_dirs = sorted(
+                set(
+                    collect_bind_dirs(
+                        list(job.input) + list(job.output) + list(job.log)
+                    )
+                )
+                | set(workflow_bind_dirs(self.workflow))
             )
         if apptainer_image:
             # wrap the whole step in our container; bind_dirs go via the env
@@ -890,6 +924,49 @@ class Executor(RemoteExecutor):
         return lsf_config
 
 
+def resolve_apptainer_image(image, image_env):
+    """
+    Return the Apptainer image to run jobs in: ``image`` if given, else the value of
+    the environment variable named ``image_env``, else ``None`` (jobs run directly).
+
+    Raises WorkflowError if ``image_env`` is set but the variable is missing or empty,
+    because the profile then asks for an image that cannot be determined.
+    """
+    if image:
+        return image
+    if not image_env:
+        return None
+    value = os.environ.get(image_env, "")
+    if not value:
+        raise WorkflowError(
+            f"--lsf-apptainer-image-env names the environment variable '{image_env}', "
+            f"but it is not set or empty. Snakemake does not seem to run inside an "
+            f"Apptainer container (which sets APPTAINER_CONTAINER); set "
+            f"--lsf-apptainer-image or the variable '{image_env}' instead."
+        )
+    return value
+
+
+def validate_apptainer_paths(image, apptainer_prefix):
+    """
+    Fail early, at plugin start, if a configured local image file or the Apptainer
+    image prefix does not exist, instead of letting every job fail after queueing.
+    URIs (``docker://...``, ``library://...``) are not checked.
+    """
+    if image and "://" not in image and not os.path.isfile(image):
+        raise WorkflowError(
+            f"The Apptainer image for the LSF jobs does not exist or is not a file: '{image}'. "
+            f"Check --lsf-apptainer-image / --lsf-apptainer-image-env, and that the path is "
+            f"visible in the container that runs Snakemake."
+        )
+    if apptainer_prefix and not os.path.isdir(os.path.expandvars(str(apptainer_prefix))):
+        raise WorkflowError(
+            f"The Apptainer image prefix (--apptainer-prefix or $APPTAINER_CACHEDIR) does not "
+            f"exist or is not a directory: '{apptainer_prefix}'. It is not mounted in the "
+            f"container that runs Snakemake, or the path is wrong."
+        )
+
+
 def resolve_env_value(env_var_name):
     """
     Return the value of the environment variable named ``env_var_name``.
@@ -951,6 +1028,85 @@ def collect_bind_dirs(paths):
                 d = parent
             if d and os.path.isdir(d):
                 dirs.add(d)
+    return sorted(dirs)
+
+
+def nearest_existing_dir(path):
+    """Return ``path`` itself if it is a directory, else its nearest existing ancestor ('' if none)."""
+    directory = path
+    while directory and not os.path.isdir(directory):
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            return ""
+        directory = parent
+    return directory
+
+
+def config_path_values(config, workdir):
+    """
+    Yield the existing filesystem paths (as absolute paths) that string values of a nested
+    workflow config refer to. Relative values are resolved against ``workdir``.
+
+    This is the counterpart of Nextflow's autoMounts for values that Snakemake does not see
+    as job files, e.g. a reference genome or a sample sheet that the rules only pass on a
+    command line.
+    """
+    stack = [config]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple, set)):
+            stack.extend(item)
+        elif isinstance(item, (str, os.PathLike)):
+            value = os.fspath(item)
+            if not value or len(value) > 4096 or "\n" in value or "://" in value:
+                continue
+            path = value if os.path.isabs(value) else os.path.join(workdir, value)
+            if os.path.exists(path):
+                yield os.path.abspath(path)
+
+
+def workflow_bind_dirs(workflow):
+    """
+    Return the existing host directories that a job's container needs because of the workflow
+    itself, beyond the job's own input/output/log files:
+
+    * the directory of the main Snakefile (workflow code, rule files, helper scripts),
+    * the Apptainer image prefix,
+    * the directories of the config files,
+    * Snakemake's source cache,
+    * the directories of the files and directories that string values of the config refer to
+      (reference genome, sample sheet, ...).
+
+    ``/`` is never returned. All attributes beyond ``main_snakefile``, ``workdir_init`` and
+    ``deployment_settings`` are optional and read defensively.
+    """
+    workdir = workflow.workdir_init
+    wanted = []  # (path, is_file_like)
+    main_snakefile = getattr(workflow, "main_snakefile", None)
+    if main_snakefile:
+        wanted.append((os.path.dirname(os.path.abspath(str(main_snakefile))), False))
+    apptainer_prefix = getattr(
+        getattr(workflow, "deployment_settings", None), "apptainer_prefix", None
+    )
+    if apptainer_prefix:
+        wanted.append((os.path.abspath(str(apptainer_prefix)), False))
+    for configfile in getattr(workflow, "configfiles", None) or []:
+        wanted.append((os.path.dirname(os.path.abspath(str(configfile))), False))
+    try:
+        wanted.append((os.path.abspath(str(workflow.source_cache_path)), False))
+    except Exception:  # not available for every workflow / Snakemake version
+        pass
+    for path in config_path_values(getattr(workflow, "config", None) or {}, workdir):
+        wanted.append((path if os.path.isdir(path) else os.path.dirname(path), False))
+
+    dirs = set()
+    for path, _ in wanted:
+        for candidate in (path, os.path.realpath(path)):
+            directory = nearest_existing_dir(candidate)
+            if directory and directory != os.sep:
+                dirs.add(directory)
     return sorted(dirs)
 
 
