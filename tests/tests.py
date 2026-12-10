@@ -495,3 +495,24 @@ class TestApptainerImageResolution:
         image.write_text("")
         validate_apptainer_paths("docker://debian", None)
         validate_apptainer_paths(str(image), str(tmp_path))
+
+
+class TestDagInputBinds:
+    def test_inputs_of_all_jobs_are_bound(self, tmp_path):
+        lib1 = tmp_path / "data" / "lib1"
+        lib2 = tmp_path / "data" / "lib2"
+        lib1.mkdir(parents=True)
+        lib2.mkdir(parents=True)
+        run = tmp_path / "run"
+        run.mkdir()
+        dag = SimpleNamespace(
+            jobs=[
+                SimpleNamespace(input=[str(lib1 / "a.fastq.gz")]),
+                SimpleNamespace(input=[str(lib2 / "b.fastq.gz")]),
+            ]
+        )
+        wf = SimpleNamespace(
+            workdir_init=str(run), main_snakefile=None, deployment_settings=None, dag=dag
+        )
+        real = os.path.realpath
+        assert workflow_bind_dirs(wf) == sorted({real(lib1), real(lib2)})

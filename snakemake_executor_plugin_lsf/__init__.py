@@ -209,6 +209,7 @@ class Executor(RemoteExecutor):
         self.run_uuid = str(uuid.uuid4())
         self._fallback_project_arg = None
         self._fallback_queue = None
+        self._workflow_bind_dirs = None
         self.apptainer_image = resolve_apptainer_image(
             getattr(self.executor_settings, "apptainer_image", None),
             getattr(self.executor_settings, "apptainer_image_env", None),
@@ -220,6 +221,12 @@ class Executor(RemoteExecutor):
                 getattr(deployment, "apptainer_prefix", None),
             )
         self.lsf_config = self.get_lsf_config()
+
+    def workflow_bind_dirs(self):
+        """The workflow-wide bind directories, computed once: they are the same for every job."""
+        if self._workflow_bind_dirs is None:
+            self._workflow_bind_dirs = workflow_bind_dirs(self.workflow)
+        return self._workflow_bind_dirs
 
     def get_python_executable(self):
         """
@@ -358,7 +365,7 @@ class Executor(RemoteExecutor):
                         list(job.input) + list(job.output) + list(job.log)
                     )
                 )
-                | set(workflow_bind_dirs(self.workflow))
+                | set(self.workflow_bind_dirs())
             )
         if apptainer_image:
             # wrap the whole step in our container; bind_dirs go via the env
@@ -1077,7 +1084,10 @@ def workflow_bind_dirs(workflow):
     * the directories of the config files,
     * Snakemake's source cache,
     * the directories of the files and directories that string values of the config refer to
-      (reference genome, sample sheet, ...).
+      (reference genome, sample sheet, ...),
+    * the directories of the input files of *all* jobs of the workflow, because a workflow
+      may validate or read all of its inputs in every job (e.g. a sample sheet listing all
+      samples) and not only the inputs of the job at hand.
 
     ``/`` is never returned. All attributes beyond ``main_snakefile``, ``workdir_init`` and
     ``deployment_settings`` are optional and read defensively.
@@ -1100,6 +1110,11 @@ def workflow_bind_dirs(workflow):
         pass
     for path in config_path_values(getattr(workflow, "config", None) or {}, workdir):
         wanted.append((path if os.path.isdir(path) else os.path.dirname(path), False))
+    dag = getattr(workflow, "dag", None)
+    if dag is not None:
+        input_files = [str(f) for job in dag.jobs for f in job.input]
+        for directory in collect_bind_dirs(input_files):
+            wanted.append((directory, False))
 
     dirs = set()
     for path, _ in wanted:
